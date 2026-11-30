@@ -49,6 +49,16 @@ teardown() {
 	assert_output --partial "VERDICT: OK"
 }
 
+@test "Pass for a quarterly hotfix whose log only reports the installer output" {
+	_debug "RUNNING ${BATS_TEST_NAME}"
+
+	_smokeTestHotfix lec-hotfix-96-on-2024.q3.5 https://hotfixes.liferay.com/2024.q3.5/liferay-dxp-2024.q3.5-hotfix-96.zip
+
+	assert_success
+	assert_output --partial "[OK] Hotfix installed: hotfix-96"
+	assert_output --partial "VERDICT: OK"
+}
+
 @test "Fail for a hotfix of a different version" {
 	_debug "RUNNING ${BATS_TEST_NAME}"
 

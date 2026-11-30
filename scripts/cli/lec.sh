@@ -537,6 +537,10 @@ _checkHotfix() {
 	upgrade_status=$?
 
 	installed_patches="$(grep -o "The following patches are installed: .*" "${log_file}" | tail -n 1 | sed "s/.*installed: //")"
+
+	if [[ -z "${installed_patches}" ]]; then
+		installed_patches="$(grep -oE "hotfix-[0-9]+(-[0-9]+)? is installed on the system" "${log_file}" | sed "s/ is installed.*//" | paste -sd, -)"
+	fi
 	error_count="$(grep -E "^[0-9-]+ [0-9:.]+ ERROR" "${log_file}" | grep -civ "license is expired")"
 
 	echo

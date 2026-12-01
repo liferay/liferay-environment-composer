@@ -43,6 +43,7 @@ teardown() {
 
 	assert_success
 	assert_output --partial "Stop it with: lec hotfix --smoke-test stop lec-hotfix-24-on-2026.q2.6"
+	assert_output --regexp "Open the portal: http://localhost:[0-9]+"
 	assert_output --partial "[OK] Hotfix installed: hotfix-24"
 	assert_output --partial "[OK] ds:unsatisfied is empty"
 	assert_output --partial "[OK] upgrade:check is empty"

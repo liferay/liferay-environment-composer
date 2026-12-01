@@ -1670,9 +1670,17 @@ _smokeTestHotfix() {
 	fi
 
 	echo "Image: liferay/dxp:${image_tag}"
-	echo "Container: ${container} at http://$(docker port "${container}" 8080 | head -n 1)"
+	echo "Container: ${container}"
 	echo "Log: ${log_file}"
 	echo "Stop it with: lec hotfix --smoke-test stop ${container}"
+
+	local host_port
+	host_port="$(docker port "${container}" 8080 2>/dev/null | head -n 1)"
+
+	if [[ -n "${host_port}" ]]; then
+		echo
+		_print_success "Open the portal: http://localhost:${host_port##*:}"
+	fi
 
 	return "${result}"
 }

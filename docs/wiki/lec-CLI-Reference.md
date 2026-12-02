@@ -72,9 +72,9 @@ lec hotfix                           # pick and download a hotfix
 
 ```sh
 lec hotfix --smoke-test <hotfix>             # test a hotfix URL, local zip, or quarterly hotfix name
-lec hotfix --smoke-test <version> <hotfix>   # same, for hotfixes whose name has no version
+lec hotfix --smoke-test <version> <hotfix>   # same, for hotfixes whose name has no version (as a URL or a local zip)
 lec hotfix --smoke-test                      # in a project: pick a hotfix for its version and test it
-lec hotfix --smoke-test stop [<container>]   # remove all hotfix smoke test containers, or only one
+lec hotfix --smoke-test stop [<container>]   # remove all hotfix smoke test containers and their folders, or only one
 ```
 
 Each test starts a throwaway `liferay/dxp` container and ends with an `OK` or `KO` verdict. See [Customizing the Liferay Image → Smoke-test a hotfix](Customizing-the-Liferay-Image#smoke-test-a-hotfix-before-deploying-it).

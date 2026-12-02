@@ -117,6 +117,40 @@ teardown() {
 	fi
 }
 
+@test "Stop without a container also removes folders whose container no longer exists" {
+	_debug "RUNNING ${BATS_TEST_NAME}"
+
+	if [[ -n "$(docker ps -a --quiet --filter "label=lec.hotfix.smoke-test=true")" ]]; then
+		skip "Hotfix smoke test containers exist, and stop without a container would remove them"
+	fi
+
+	local container
+	container="lec-hotfix-bats-${BATS_TEST_NUMBER}-$(_timestamp)"
+
+	TEST_OTHER_CONTAINER="${container}-other"
+
+	docker create --name "${TEST_OTHER_CONTAINER}" busybox:latest >/dev/null
+
+	local tests_dir="${BATS_TEST_TMPDIR}/.liferay/workspace/hotfix-tests"
+
+	mkdir -p "${tests_dir}/${container}/liferay/patching" "${tests_dir}/${TEST_OTHER_CONTAINER}"
+
+	DOCKER_CONFIG="${DOCKER_CONFIG:-${HOME}/.docker}" HOME="${BATS_TEST_TMPDIR}" run _lec hotfix --smoke-test stop
+
+	assert_success
+	assert_output --partial "Removing the folder of ${container}"
+
+	if [[ -d "${tests_dir}/${container}" ]]; then
+		_debug "[FAILED] the orphan folder was not removed"
+		return 1
+	fi
+
+	if [[ ! -d "${tests_dir}/${TEST_OTHER_CONTAINER}" ]]; then
+		_debug "[FAILED] the folder of an existing container was removed"
+		return 2
+	fi
+}
+
 @test "Fail for a hotfix name without a version" {
 	_debug "RUNNING ${BATS_TEST_NAME}"
 

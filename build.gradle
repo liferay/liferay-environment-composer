@@ -8,6 +8,8 @@ plugins {
 	id "com.avast.gradle.docker-compose" version "0.17.10"
 	id "docker-common"
 	id "docker-database-saas"
+	id "docker-k3s"
+	id "docker-k3s-client-extensions"
 	id "docker-keycloak"
 	id "docker-liferay-bundle"
 }
@@ -49,7 +51,10 @@ tasks.register("exportContainerData") {
 
 			String backupFileName = "${volumeName.substring(config.namespace.length() + 1)}.tar"
 
-			if (backupFileName.equals("dumps.tar")) {
+			// The k3s cluster's state (its image store, keys and tokens) is
+			// rebuilt on start, so it is not exported.
+
+			if (backupFileName.equals("dumps.tar") || backupFileName.equals("k3s-data.tar")) {
 				return
 			}
 

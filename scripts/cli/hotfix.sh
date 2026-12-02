@@ -181,7 +181,7 @@ _smokeTestHotfix() {
 
 	if [[ $# -eq 1 ]]; then
 		hotfix_source="${1}"
-		version="$(grep -oE "20[0-9]{2}\.q[1-4]\.[0-9]+(-lts)?" <<<"${hotfix_source}" | head -n 1)"
+		version="$(basename "${hotfix_source}" | grep -oE "20[0-9]{2}\.q[1-4]\.[0-9]+(-lts)?" | head -n 1)"
 	elif [[ $# -eq 2 ]]; then
 		version="${1}"
 		hotfix_source="${2}"
@@ -193,7 +193,7 @@ _smokeTestHotfix() {
 
 	if [[ ! -f "${hotfix_source}" ]] && [[ "${hotfix_source}" != http*://* ]]; then
 		local hotfix_version
-		hotfix_version="$(grep -oE "20[0-9]{2}\.q[1-4]\.[0-9]+(-lts)?" <<<"${hotfix_source}" | head -n 1)"
+		hotfix_version="$(basename "${hotfix_source}" | grep -oE "20[0-9]{2}\.q[1-4]\.[0-9]+(-lts)?" | head -n 1)"
 
 		if [[ -z "${hotfix_version}" ]]; then
 			_errorExit "${hotfix_source} is not a local file, and its name does not include a quarterly version to build its URL"

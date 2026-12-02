@@ -39,6 +39,7 @@ For day-to-day use, set up the [`lec` CLI](lec-CLI-Reference), which creates per
 | [Elasticsearch Service](Elasticsearch-Service) | Standalone Elasticsearch |
 | [Webserver Service](Webserver-Service) | NGINX, HTTPS, ModSecurity, hostnames |
 | [Mail and LDAP Services](Mail-and-LDAP-Services) | Mail capture and LDAP directory |
+| [Client Extensions in k3s](Client-Extensions-in-k3s) | Microservice client extensions on a local Kubernetes cluster, through the Liferay Cloud Native chart |
 | **Operations** | |
 | [Saving and Sharing Data](Saving-and-Sharing-Data) | Persisting, exporting, and importing data; sharing a workspace |
 | [Profiling Liferay](Profiling-Liferay) | Glowroot, YourKit |

@@ -94,28 +94,56 @@ _runGogoCommand() {
 	local command="${2}"
 
 	local output
-	local result
 
 	# shellcheck disable=SC2016
-	output="$(docker exec "${container}" bash -c '
-		if command -v telnet >/dev/null; then
-			(sleep 2; echo "${0}"; sleep 20; echo "disconnect"; sleep 1; echo "y"; sleep 1) | telnet localhost 11311 2>&1
-		else
-			exec 3<>/dev/tcp/localhost/11311
-			(sleep 2; echo "${0}"; sleep 20; echo "disconnect"; sleep 1; echo "y") >&3 &
-			timeout 26 cat <&3
-		fi
-	' "${command}" | tr -d '\r')"
+	if ! output="$(docker exec "${container}" bash -c '
+		coproc GOGO { telnet localhost 11311 2>/dev/null; }
 
-	if ! grep -q "g!" <<<"${output}"; then
-		echo "(could not reach Gogo Shell)"
+		_readUntilPrompt() {
+			local buffer=""
+			local chunk
+			local deadline=$((SECONDS + ${1}))
+			local status
+
+			while [[ "${buffer: -3}" != "g! " ]]; do
+				if ((SECONDS >= deadline)); then
+					return 1
+				fi
+
+				chunk=""
+
+				IFS= read -r -d "" -N 65536 -t 0.2 chunk <&"${GOGO[0]}"
+
+				status=$?
+
+				buffer+="${chunk}"
+
+				if ((status > 0 && status <= 128)) && [[ -z "${chunk}" ]]; then
+					return 1
+				fi
+			done
+
+			printf "%s" "${buffer%g! }"
+		}
+
+		_readUntilPrompt 30 >/dev/null || exit 2
+
+		echo "${0}" >&"${GOGO[1]}"
+
+		output="$(_readUntilPrompt 120)" || exit 2
+
+		printf "disconnect\ny\n" >&"${GOGO[1]}"
+
+		printf "%s" "${output}" | tr -d "\r" | tail -n +2 | sed "/^\s*$/d"
+	' "${command}")"; then
+		echo "(Gogo Shell did not answer, or ${command} did not finish within 2 minutes)"
+
 		return 2
 	fi
 
-	result="$(sed -n "\\|${command}|,/disconnect/p" <<<"${output}" | grep -vE "^(g! )?(${command}|disconnect)?\s*$")"
+	if [[ -n "${output}" ]]; then
+		echo "${output}"
 
-	if [[ -n "${result}" ]]; then
-		echo "${result}"
 		return 1
 	fi
 

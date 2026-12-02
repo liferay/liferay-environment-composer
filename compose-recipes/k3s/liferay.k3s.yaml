@@ -5,10 +5,13 @@ services:
                 condition: service_healthy
         # The default instance's host, which the PortalK8sAgent advertises as the
         # dxp mainDomain. Client extensions call Liferay at it, and inside the
-        # cluster CoreDNS sends *.localtest.me to traefik. Applied when Liferay
-        # creates the instance, so a fresh database.
+        # cluster CoreDNS sends *.localtest.me to traefik. Synced on every
+        # startup, so it also replaces "localhost" in a database that already
+        # has the instance (such as the image's own Hypersonic database).
         environment:
             -   LIFERAY_COMPANY_PERIOD_DEFAULT_PERIOD_VIRTUAL_PERIOD_HOST_PERIOD_NAME=${NAMESPACE}.localtest.me
+            -   LIFERAY_COMPANY_PERIOD_DEFAULT_PERIOD_VIRTUAL_PERIOD_HOST_PERIOD_SYNC_PERIOD_ON_PERIOD_STARTUP=true
+            -   LIFERAY_VIRTUAL_PERIOD_HOSTS_PERIOD_VALID_PERIOD_HOSTS=${LIFERAY_VALID_HOSTS},*.localhost,*.localtest.me
     # A socat that joins Liferay's network namespace and forwards loopback :80 to
     # traefik in the k3s container. A CX ingress host resolves to loopback
     # everywhere (127.0.0.1 / ::1), so this gives Liferay's loopback:80 somewhere

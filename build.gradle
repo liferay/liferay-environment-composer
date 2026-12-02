@@ -300,6 +300,13 @@ dockerDeploy {
 	dependsOn ":prepareYourKitAgent"
 }
 
+// The Workspace sets up a yarn workspace from every package.json in the
+// repository. Leave out the vendored BATS submodules under scripts.
+
+tasks.named("setUpYarn") {
+	excludes "scripts"
+}
+
 composeBuild {
 	dependsOn ":prepareLiferayKeystoreFile"
 }

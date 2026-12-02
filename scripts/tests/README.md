@@ -272,6 +272,34 @@ Use `return` with a non-zero exit code to fail a test. Do not use `exit` — tha
 
 Using distinct return codes (1, 2, 3...) makes it easier to identify which assertion failed.
 
+## Test Fixtures
+
+The database dumps used by `test-database-import.test.sh` are not in the repository. They are stored in a public Google Cloud Storage bucket:
+
+```
+gs://liferay-devtools/liferay-environment-composer/test-resources/database-support-tests/
+```
+
+`_download_database_dump` downloads a file over HTTPS on first use and caches it in `scripts/tests/resources/test-database-import/` (gitignored). The test name is the path of the file in the bucket, for example `raw/postgres/lportal_psql.sql`. Uncompressed dumps are in `raw/<database>/` and archives are in `archives/<database>/`.
+
+Anyone can download the files, but uploading requires write access to the bucket. To add a fixture, ask a LEC maintainer to upload it, then add a test that calls `_test_import_dump` with its path. Delete your local copy in `scripts/tests/resources/test-database-import/` when a fixture changes, because the cached file is not refreshed.
+
+Fixtures derived from other fixtures:
+
+- `raw/postgres/lportal_psql_liferay_schema.sql` is `raw/postgres/lportal_psql.sql` with the tables in a `liferay` schema instead of `public`:
+
+	```bash
+	{
+		echo "CREATE SCHEMA liferay;"
+
+		sed "s/public\./liferay./g" lportal_psql.sql
+	} > lportal_psql_liferay_schema.sql
+	```
+
+- `raw/postgres/lportal_psql_liferay_schema.dump` is created by importing `lportal_psql_liferay_schema.sql` into a `postgres` container (using the PostgreSQL version from `gradle.properties`) and running `pg_dump --dbname=lportal --format=custom`.
+- `raw/postgres/lportal_psql_binary_named_sql.sql` is a copy of `lportal_psql_liferay_schema.dump`, which is a binary dump with a `.sql` name.
+- `archives/postgres/lportal_psql_two_binary_dumps.tar.gz` contains `lportal_psql_binary_named_sql.sql` and `lportal_psql_liferay_schema.dump`.
+
 ## Tips
 
 - **Filtering is essential during development.** The full database-import suite has 20 tests, each spinning up Docker containers. Use `--filter` to run only what you need.

@@ -329,8 +329,11 @@ _smokeTestHotfix() {
 }
 _stopHotfixSmokeTests() {
 	local containers=("${@}")
+	local remove_orphan_folders=0
 
 	if [[ "${#containers[@]}" -eq 0 ]]; then
+		remove_orphan_folders=1
+
 		local name
 
 		while read -r name; do
@@ -338,12 +341,8 @@ _stopHotfixSmokeTests() {
 		done < <(docker ps -a --filter "label=lec.hotfix.smoke-test=true" --format "{{.Names}}")
 	fi
 
-	if [[ "${#containers[@]}" -eq 0 ]]; then
-		_print_success "There are no hotfix smoke test containers"
-		return
-	fi
-
 	local container
+	local removed=0
 
 	for container in "${containers[@]}"; do
 		if [[ "$(docker inspect --format '{{index .Config.Labels "lec.hotfix.smoke-test"}}' "${container}" 2>/dev/null)" != "true" ]]; then
@@ -354,7 +353,35 @@ _stopHotfixSmokeTests() {
 		docker rm -f "${container}" >/dev/null
 
 		rm -rf "${LIFERAY_WORKSPACE_HOME}/hotfix-tests/${container}"
+
+		removed=$((removed + 1))
 	done
+
+	if [[ "${remove_orphan_folders}" -gt 0 ]]; then
+		local work_dir
+
+		for work_dir in "${LIFERAY_WORKSPACE_HOME}/hotfix-tests"/*/; do
+			if [[ ! -d "${work_dir}" ]]; then
+				continue
+			fi
+
+			container="$(basename "${work_dir}")"
+
+			if docker container inspect "${container}" &>/dev/null; then
+				continue
+			fi
+
+			_print_step "Removing the folder of ${container}, whose container no longer exists"
+			rm -rf "${work_dir}"
+
+			removed=$((removed + 1))
+		done
+	fi
+
+	if [[ "${removed}" -eq 0 ]]; then
+		_print_success "There are no hotfix smoke test containers or folders"
+		return
+	fi
 
 	_print_success "Done"
 }

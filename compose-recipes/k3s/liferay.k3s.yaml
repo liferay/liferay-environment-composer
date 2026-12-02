@@ -1,0 +1,29 @@
+services:
+    liferay:
+        depends_on:
+            k3s:
+                condition: service_healthy
+        # The default instance's host, which the PortalK8sAgent advertises as the
+        # dxp mainDomain. Client extensions call Liferay at it, and inside the
+        # cluster CoreDNS sends *.localtest.me to traefik. Applied when Liferay
+        # creates the instance, so a fresh database.
+        environment:
+            -   LIFERAY_COMPANY_PERIOD_DEFAULT_PERIOD_VIRTUAL_PERIOD_HOST_PERIOD_NAME=${NAMESPACE}.localtest.me
+    # A socat that joins Liferay's network namespace and forwards loopback :80 to
+    # traefik in the k3s container. A CX ingress host resolves to loopback
+    # everywhere (127.0.0.1 / ::1), so this gives Liferay's loopback:80 somewhere
+    # to go: a server-side call to http://<sid>.<vid>.localtest.me leaves Liferay
+    # on 127.0.0.1:80 -> here -> k3s:80 (traefik) -> routed by Host header -> CX.
+    # The browser reaches the same ingress URL via the host's loopback, so one
+    # address serves both the browser and Liferay (no NodePort split needed).
+    localhost-proxy:
+        command: TCP-LISTEN:80,fork,bind=127.0.0.1 TCP:k3s:80
+        container_name: ${NAMESPACE}-localhost-proxy
+        depends_on:
+            k3s:
+                condition: service_healthy
+            liferay:
+                condition: service_started
+        image: alpine/socat:1.8.1.1@sha256:7f9a06753033f2b7de18edc2353f2c15153413d95a039163c6db270fc7a6c3b0
+        network_mode: service:liferay
+        restart: unless-stopped

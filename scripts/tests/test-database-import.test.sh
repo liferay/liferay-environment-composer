@@ -123,6 +123,33 @@ teardown() {
 @test "raw/postgres/lportal_psql.sql" {
 	_test_import_dump postgres raw/postgres/lportal_psql.sql
 }
+@test "raw/postgres/lportal_psql_liferay_schema.sql" {
+	_test_import_dump postgres raw/postgres/lportal_psql_liferay_schema.sql
+}
+@test "raw/postgres/lportal_psql_liferay_schema.dump" {
+	_test_import_dump postgres raw/postgres/lportal_psql_liferay_schema.dump
+}
+@test "raw/postgres/lportal_psql_binary_named_sql.sql" {
+	_test_import_dump postgres raw/postgres/lportal_psql_binary_named_sql.sql
+}
+@test "archives/postgres/lportal_psql_two_binary_dumps.tar.gz fails before importing" {
+	_debug "RUNNING ${BATS_TEST_NAME}"
+
+	if [[ ! -f "${TEST_RESOURCES_DIR}/archives/postgres/lportal_psql_two_binary_dumps.tar.gz" ]]; then
+		_download_database_dump archives/postgres/lportal_psql_two_binary_dumps.tar.gz
+	fi
+
+	cp "${TEST_RESOURCES_DIR}/archives/postgres/lportal_psql_two_binary_dumps.tar.gz" ./dumps/
+
+	_writeProperty "lr.docker.environment.service.enabled[liferay]" "false"
+	_writeProperty "lr.docker.environment.service.enabled[postgres]" "true"
+
+	run ./gradlew clean importDatabaseDumps
+
+	assert_failure
+	assert_output --partial "Aborting because multiple binary dump files were found"
+	refute_output --partial "Restoring /dumps/"
+}
 @test "archives/sqlserver/lportal.bak.gz" {
 	_test_import_dump sqlserver archives/sqlserver/lportal.bak.gz
 }

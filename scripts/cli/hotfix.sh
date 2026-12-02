@@ -249,6 +249,14 @@ _smokeTestHotfix() {
 		fi
 	fi
 
+	if ! _is_program unzip; then
+		_print_warn "unzip is not installed, so ${hotfix_file} is not checked for a truncated or damaged download"
+	elif ! unzip -tq "${hotfix_file}" &>/dev/null; then
+		rm -f "${hotfix_file}"
+
+		_errorExit "${hotfix_source} is not a valid zip file"
+	fi
+
 	_print_step "Pulling liferay/dxp:${image_tag}"
 	if ! docker pull --quiet "liferay/dxp:${image_tag}" >/dev/null; then
 		_errorExit "Cannot pull liferay/dxp:${image_tag}"

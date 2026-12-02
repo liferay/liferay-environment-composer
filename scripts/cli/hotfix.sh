@@ -229,7 +229,7 @@ _smokeTestHotfix() {
 	local container="lec-${hotfix_id}-on-${image_tag}"
 
 	if docker container inspect "${container}" &>/dev/null; then
-		_errorExit "Container ${container} already exists. Remove it with: docker rm -f ${container}"
+		_errorExit "Container ${container} already exists. Remove it with: lec hotfix --smoke-test stop ${container}"
 	fi
 
 	local work_dir="${LIFERAY_WORKSPACE_HOME}/hotfix-tests/${container}"
@@ -344,6 +344,8 @@ _stopHotfixSmokeTests() {
 
 		_print_step "Removing ${container}"
 		docker rm -f "${container}" >/dev/null
+
+		rm -rf "${LIFERAY_WORKSPACE_HOME}/hotfix-tests/${container}"
 	done
 
 	_print_success "Done"

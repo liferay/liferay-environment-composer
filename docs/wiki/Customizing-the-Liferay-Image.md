@@ -41,6 +41,18 @@ lr.docker.environment.hotfix.urls=\
 
 Or run `lec hotfix`: it lists hotfixes for the project's Liferay version, downloads the one you pick, and adds its URL to the property.
 
+### Smoke-test a hotfix before deploying it
+
+`lec hotfix --smoke-test` checks that a hotfix installs and that the portal starts cleanly with it, without a project. It starts a throwaway `liferay/dxp` container with the hotfix and Hypersonic, then reports whether the hotfix is in the installed patches, the `ERROR` lines and exceptions in the log, and the output of `ds:unsatisfied` and `upgrade:check`. It ends with an `OK` or `KO` verdict and exits with `0` or `1`. `ERROR` lines in the log are listed for review but do not make the verdict `KO`, so an `OK` verdict does not mean the log is clean.
+
+```sh
+lec hotfix --smoke-test liferay-dxp-2026.q2.6-hotfix-24.zip
+```
+
+The hotfix can be a URL, a local zip, or just the name of a quarterly hotfix, which also gives the Liferay version and the download URL. For other hotfixes, such as 7.4 ones, pass the version first and give the hotfix as a URL or a local zip, because their name is not enough to build the download URL: `lec hotfix --smoke-test 7.4-u92 https://hotfixes.liferay.com/7.4.13/liferay-hotfix-7580-7413.zip`. Inside a project, `lec hotfix --smoke-test` without a hotfix lets you pick one for the project's version and tests it without changing the project.
+
+The container stays running for inspection, and the command ends with a link to open the portal in the browser. Its work folder, with the hotfix and the startup log, is under `~/.liferay/workspace/hotfix-tests/<container>/`. Remove the container and its folder with `lec hotfix --smoke-test stop <container>`. Without a container, `lec hotfix --smoke-test stop` removes all smoke test containers and their folders, and also the folders left by containers that no longer exist. See [lec CLI Reference](lec-CLI-Reference#smoke-test-a-hotfix).
+
 Clean up downloaded hotfixes with [`./gradlew cleanPrepareHotfixes`](Gradle-Task-Reference).
 
 ## Enable clustering

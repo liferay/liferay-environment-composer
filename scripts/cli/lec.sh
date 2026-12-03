@@ -133,6 +133,11 @@ _printHelpAndExit() {
 		  clean                                     Stop a Composer project and remove Docker volumes
 		  exportData                                Export container data for a Composer project
 		  hotfix                                    Download a hotfix
+		  hotfix --smoke-test [<version>] <hotfix>  Start a lightweight liferay/dxp container with a hotfix and check its startup, the log,
+		                                            ds:unsatisfied and upgrade:check. <hotfix> is a URL, a local zip, or a quarterly hotfix name such as
+		                                            liferay-dxp-2026.q2.6-hotfix-24.zip, which also gives the version. Without <hotfix>, select one for the
+		                                            current project's version.
+		  hotfix --smoke-test stop [<container>]    Remove all hotfix smoke test containers, or only the given one
 		  list [<entity>]                           List entities of a various types
 		  ports                                     List exposed ports for a Composer project
 		  remove, rm [<project identifier>]         Completely tear down and remove one or more Composer projects
@@ -560,6 +565,20 @@ _removeWorktree() {
 
 	_print_success "Project ${worktree_name} removed"
 }
+_resolveReleaseKey() {
+	local version="${1#dxp-}"
+
+	local candidate
+
+	for candidate in "dxp-${version}" "dxp-${version}-lts" "dxp-${version%-lts}"; do
+		if _isReleaseVersion "${candidate}"; then
+			echo "${candidate}"
+			return
+		fi
+	done
+
+	return 1
+}
 _selectLiferayRelease() {
 	local promptMessage="Select a Liferay release"
 
@@ -785,6 +804,9 @@ _cmd_completions() {
 		local command="${2}"
 
 		case "${command}" in
+		hotfix)
+			echo "--smoke-test"
+			;;
 		init)
 			echo "--service"
 			echo "--start"
@@ -909,48 +931,6 @@ cmd_exportData() {
 
 		_print_success "Container data exported to ${PROJECT_DIRECTORY}/${exportedDataRelativeDir}"
 	)
-}
-cmd_hotfix() {
-	_checkProjectDirectory "${PWD}"
-
-	(
-		cd "${PROJECT_DIRECTORY}" || exit
-
-		local dxpVersion
-		dxpVersion=$(grep '^liferay.workspace.product=' gradle.properties | cut -d'=' -f 2 | sed 's/^dxp-//g')
-
-		if [[ ${dxpVersion} == 7.0* ]]; then
-			dxpVersion=7.0.10
-		elif [[ ${dxpVersion} == 7.1* ]]; then
-			dxpVersion=7.1.10
-		elif [[ ${dxpVersion} == 7.2* ]]; then
-			dxpVersion=7.2.10
-		elif [ "${dxpVersion}" == "7.3-u36" ]; then
-			dxpVersion=7.3.10-u36
-		elif [[ ${dxpVersion} == 7.3* ]]; then
-			dxpVersion=7.3.10
-		elif [[ ${dxpVersion} == 7.4* ]]; then
-			dxpVersion=7.4.13
-		fi
-
-		local hotfixFileName
-		hotfixFileName=$(curl -s "https://hotfixes.liferay.com/${dxpVersion}/" | grep -o '<a href="[^"]*">' | cut -d'"' -f 2 | grep 'hotfix-' | _select "Select a hotfix number" --exact --query="hotfix-")
-
-		if [ "" == "${hotfixFileName}" ]; then
-			exit 0
-		fi
-
-		local hotfixLocalPath
-		hotfixLocalPath="configs/common/patching/${hotfixFileName}"
-
-		local hotfixURL
-		hotfixURL="https://hotfixes.liferay.com/${dxpVersion}/${hotfixFileName}"
-
-		test ! -f "${hotfixLocalPath}" && _print_step "Downloading hotfix ${hotfixURL}" && curl --progress-bar "${hotfixURL}" --output "${hotfixLocalPath}"
-		_writeProperty "lr.docker.environment.hotfix.urls" "${hotfixURL}" gradle.properties
-	)
-
-	_print_success "$(grep --colour=never '^lr.docker.environment.hotfix.urls=' gradle.properties)"
 }
 cmd_importDLStructure() {
 	_checkProjectDirectory "${PWD}"
@@ -1422,6 +1402,13 @@ cmd_update() {
 cmd_version() {
 	_git describe --tags --abbrev=0 2>/dev/null
 }
+
+#
+# COMMANDS IN SEPARATE FILES
+#
+
+# shellcheck source=scripts/cli/hotfix.sh
+source "$(dirname "${BASH_SOURCE[0]}")/hotfix.sh"
 
 #
 # GO

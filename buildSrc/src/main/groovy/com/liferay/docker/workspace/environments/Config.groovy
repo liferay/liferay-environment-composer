@@ -94,6 +94,44 @@ class Config {
 			this.lxcRepositoryPath = lxcRepositoryPathEnvironmentVariable
 		}
 
+		String k3sCxChartProperty = project.findProperty("lr.docker.environment.k3s.cx.chart")
+
+		if (k3sCxChartProperty != null) {
+			this.k3sCxChart = k3sCxChartProperty
+		}
+
+		String k3sCxChartVersionProperty = project.findProperty("lr.docker.environment.k3s.cx.chart.version")
+
+		if (k3sCxChartVersionProperty != null) {
+			this.k3sCxChartVersion = k3sCxChartVersionProperty
+		}
+
+		String k3sDxpOperatorChartProperty = project.findProperty("lr.docker.environment.k3s.dxp.operator.chart")
+
+		if (k3sDxpOperatorChartProperty != null) {
+			this.k3sDxpOperatorChart = k3sDxpOperatorChartProperty
+		}
+
+		String k3sDxpOperatorChartVersionProperty = project.findProperty("lr.docker.environment.k3s.dxp.operator.chart.version")
+
+		if (k3sDxpOperatorChartVersionProperty != null) {
+			this.k3sDxpOperatorChartVersion = k3sDxpOperatorChartVersionProperty
+		}
+
+		String k3sDxpOperatorImageProperty = project.findProperty("lr.docker.environment.k3s.dxp.operator.image")
+
+		if (k3sDxpOperatorImageProperty != null) {
+			this.k3sDxpOperatorImage = k3sDxpOperatorImageProperty
+		}
+
+		this.k3sCxLiferayYamlFiles = this.toList(project.findProperty("lr.docker.environment.k3s.cx.liferay.yaml"))
+
+		String k3sKubeconfigDefaultProperty = project.findProperty("lr.docker.environment.k3s.kubeconfig.default")
+
+		if (k3sKubeconfigDefaultProperty != null) {
+			this.k3sKubeconfigDefault = k3sKubeconfigDefaultProperty.toBoolean()
+		}
+
 		String liferayUserPasswordProperty = project.findProperty("lr.docker.environment.liferay.user.password")
 
 		if (liferayUserPasswordProperty != null) {
@@ -257,6 +295,8 @@ class Config {
 		if (mediaPreviewEnabledProperty != null) {
 			this.mediaPreviewEnabled = mediaPreviewEnabledProperty
 		}
+
+		this.useK3s = this.services.contains("k3s")
 
 		this.useKeycloak = this.services.contains("keycloak")
 
@@ -505,6 +545,13 @@ class Config {
 	public boolean is74OrQuarterly = false
 	public boolean isARM = false
 	public boolean isNightly = false
+	public String k3sCxChart = "oci://us-central1-docker.pkg.dev/external-assets-prd/liferay-helm-chart/liferay-client-extension"
+	public String k3sCxChartVersion = "0.2.0"
+	public List<String> k3sCxLiferayYamlFiles = new ArrayList<String>()
+	public String k3sDxpOperatorChart = "oci://us-central1-docker.pkg.dev/external-assets-prd/liferay-helm-chart/liferay-dxp-operator"
+	public String k3sDxpOperatorChartVersion = "0.3.0"
+	public String k3sDxpOperatorImage = ""
+	public boolean k3sKubeconfigDefault = false
 	public String liferayDockerImageId = ""
 	public String liferayUserPassword = "test"
 	public String lxcBackupPassword = null
@@ -529,6 +576,7 @@ class Config {
 	public boolean useDatabaseMySQL = false
 	public boolean useDatabasePostgreSQL = false
 	public boolean useDatabaseSQLServer = false
+	public boolean useK3s = false
 	public boolean useKeycloak = false
 	public boolean useLiferay = false
 	public boolean useWebserver = false

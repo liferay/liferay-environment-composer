@@ -1,0 +1,451 @@
+import groovy.json.JsonGenerator
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+ext {
+	containerdSocket = "/run/k3s/containerd/containerd.sock"
+	cxNamespace = "default"
+	dxpOperatorChart = config.k3sDxpOperatorChart
+	dxpOperatorChartVersion = config.k3sDxpOperatorChartVersion
+	dxpOperatorImage = config.k3sDxpOperatorImage
+	dxpOperatorName = "dxp-operator"
+	dxpOperatorNamespace = "dxp-operator-system"
+	gatewayName = "liferay"
+	gatewayNamespace = "kube-system"
+	helmImage = "alpine/helm:4.3.1@sha256:e3f8d5c462d75470fbb1fce79ad5c20063657096d1f98c0fcea869e2600e2e5e"
+	k3s = "${config.namespace}-k3s"
+	liferayContainer = "${config.namespace}-liferay"
+	managedLabel = "lxc.liferay.com/managed"
+
+	// The traefik that the k3s image bundles; its Gateway API CRDs come from the
+	// same k3s image (see deployGateway).
+
+	traefikImage = "traefik:v3.5.1"
+
+	// The agent names the dxp and ext-init ConfigMaps by the instance webId
+	// (company.getWebId()). Read it from the portal properties as the rest of
+	// Composer does, else Liferay's own default. No database needed.
+
+	webId = getPortalPropertyValue("company.default.web.id") ?: "liferay.com"
+
+	captureOutput = {
+		List<String> command, String input = null ->
+
+		ByteArrayOutputStream out = new ByteArrayOutputStream()
+
+		exec {
+			commandLine command
+
+			if (input != null) {
+				standardInput = new ByteArrayInputStream(input.getBytes("UTF-8"))
+			}
+
+			standardOutput = out
+		}
+
+		return out.toString("UTF-8")
+	}
+
+	kubectlApply = {
+		String manifests ->
+
+		exec {
+			commandLine "docker", "exec", "-i", k3s, "kubectl", "apply", "-f", "-"
+			standardInput = new ByteArrayInputStream(manifests.getBytes("UTF-8"))
+		}
+	}
+
+	deepMerge = {
+		Map base, Map overlay ->
+
+		Map merged = new LinkedHashMap(base)
+
+		overlay.each {
+			key, value ->
+
+			merged[key] = ((merged[key] instanceof Map) && (value instanceof Map)) ? deepMerge(merged[key], value) : value
+		}
+
+		return merged
+	}
+
+	helmTemplate = {
+		String releaseName, String chart, String chartVersion, String namespace, Map values, List<String> extraArgs = [] ->
+
+		File valuesDir = new File(buildDir, "cx-chart/${releaseName}")
+
+		valuesDir.mkdirs()
+
+		// Helm reads values as YAML, which rejects the surrogate pair escapes JSON
+		// uses for characters such as emoji, so write them unescaped.
+
+		new File(valuesDir, "values.json").setText(new JsonGenerator.Options().disableUnicodeEscaping().build().toJson(values), "UTF-8")
+
+		String user = ["id", "-u"].execute().text.trim() + ":" + ["id", "-g"].execute().text.trim()
+
+		List<String> command = ["docker", "run", "--rm", "--user", user, "--env", "HOME=/tmp", "--volume", "${valuesDir.absolutePath}:/values:ro"]
+
+		String chartReference = chart
+
+		if (!chart.startsWith("oci://") && file(chart).isDirectory()) {
+			command += ["--volume", "${file(chart).absolutePath}:/chart:ro"]
+
+			chartReference = "/chart"
+		}
+
+		command += [helmImage, "template", releaseName, chartReference, "--namespace", namespace, "--values", "/values/values.json"]
+
+		if (chartReference.startsWith("oci://") && chartVersion) {
+			command += ["--version", chartVersion]
+		}
+
+		return captureOutput(command + extraArgs)
+	}
+
+	// Convert rendered YAML to JSON objects with kubectl so the manifests can be
+	// split and adjusted as data.
+
+	toObjects = {
+		String yaml ->
+
+		String output = captureOutput(["docker", "exec", "-i", k3s, "kubectl", "create", "--dry-run=client", "--output=json", "--filename=-"], yaml)
+
+		// kubectl prints one pretty-printed document per object, each closed by a
+		// "}" in the first column.
+
+		List<Map> objects = []
+		StringBuilder document = new StringBuilder()
+
+		output.eachLine {
+			String line ->
+
+			document.append(line).append("\n")
+
+			if (line == "}") {
+				objects << new JsonSlurper().parseText(document.toString())
+
+				document.setLength(0)
+			}
+		}
+
+		return objects
+	}
+
+	// docker save an image into k3s's containerd. The values are passed as
+	// arguments, not as shell source.
+
+	importImageCommand = {
+		String image ->
+
+		return ["bash", "-c", 'docker save "$0" | docker exec -i "$1" ctr -a "$2" -n k8s.io images import -', image, k3s, containerdSocket]
+	}
+}
+
+// The k3s cluster that client extensions deploy into (see
+// docker-k3s-client-extensions.gradle): the DXP operator, traefik's Gateway, the
+// PortalK8sAgent's API credentials and a kubeconfig for the host, plus the
+// kubectl and helm helpers both files use. Helm runs in a container, so the host
+// needs nothing beyond Docker.
+//
+// Properties (read by Config):
+//
+// lr.docker.environment.k3s.dxp.operator.chart: the DXP operator's chart
+// lr.docker.environment.k3s.dxp.operator.chart.version: its chart version
+// lr.docker.environment.k3s.dxp.operator.image: its image repository
+// lr.docker.environment.k3s.kubeconfig.default: also write ~/.kube/config
+
+tasks.register("deployDxpOperator") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	description = "Install the DXP operator that delivers client extensions to the PortalK8sAgent."
+	group = "liferay k8s"
+
+	doLast {
+		kubectlApply(JsonOutput.toJson([apiVersion: "v1", kind: "Namespace", metadata: [name: dxpOperatorNamespace]]))
+
+		Map operatorValues = [clientExtensions: [enabled: true], fullnameOverride: dxpOperatorName]
+
+		if (dxpOperatorImage) {
+			operatorValues.image = [repository: dxpOperatorImage]
+		}
+
+		kubectlApply(helmTemplate(dxpOperatorName, dxpOperatorChart, dxpOperatorChartVersion, dxpOperatorNamespace, operatorValues, ["--include-crds"]))
+
+		// What the platform's default chart sets up in DXP's namespace: client
+		// extensions may run there, and the operator may write its ConfigMaps.
+
+		kubectlApply(
+			JsonOutput.toJson(
+				[
+					apiVersion: "v1",
+					items: [
+						[
+							apiVersion: "v1",
+							data: [allowedNamespaces: cxNamespace],
+							kind: "ConfigMap",
+							metadata: [labels: ["lxc.liferay.com/metadataType": "client-extension-policy"], name: "client-extension-policy", namespace: cxNamespace]
+						],
+						[
+							apiVersion: "rbac.authorization.k8s.io/v1",
+							kind: "RoleBinding",
+							metadata: [name: "client-extension-delivery-role-binding", namespace: cxNamespace],
+							roleRef: [apiGroup: "rbac.authorization.k8s.io", kind: "ClusterRole", name: "client-extension-delivery-cluster-role"],
+							subjects: [[kind: "ServiceAccount", name: dxpOperatorName, namespace: dxpOperatorNamespace]]
+						]
+					],
+					kind: "List"
+				]))
+
+		exec {
+			commandLine "docker", "exec", k3s, "kubectl", "rollout", "status", "deployment/${dxpOperatorName}", "--namespace=${dxpOperatorNamespace}", "--timeout=180s"
+		}
+	}
+}
+
+// Deploy a minimal traefik directly (image pre-imported so the pod never
+// pulls), a lean alternative to k3s's built-in traefik and helm-controller. It
+// serves the chart's HTTPRoutes through a Gateway and Liferay through an
+// Ingress.
+
+tasks.register("deployGateway") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	description = "Deploy a minimal traefik with a Gateway API Gateway (hostPort 80) into k3s."
+	group = "liferay k8s"
+
+	doLast {
+		exec {
+			commandLine "bash", "-c", 'docker image inspect "$0" >/dev/null 2>&1 || docker pull -q "$0"; docker save "$0" | docker exec -i "$1" ctr -a "$2" -n k8s.io images import -', traefikImage, k3s, containerdSocket
+		}
+
+		// The Gateway API CRDs from the traefik-crd chart the k3s image bundles,
+		// so they match the k3s version and need no download. Server-side
+		// apply, because they are too large for the last-applied annotation.
+
+		String gatewayCrds = captureOutput(
+			["bash", "-c", "docker exec ${k3s} sh -c 'cat /var/lib/rancher/k3s/server/static/charts/traefik-crd-*.tgz' | docker run --entrypoint sh --env CRD_GROUP=gateway.networking.k8s.io --env HOME=/tmp --interactive --rm ${helmImage} -c 'cat > /tmp/traefik-crd.tgz && helm template traefik-crd /tmp/traefik-crd.tgz | yq eval-all \"select(.spec.group == env(CRD_GROUP))\"'".toString()])
+
+		exec {
+			commandLine "docker", "exec", "-i", k3s, "kubectl", "apply", "--server-side", "--force-conflicts", "-f", "-"
+			standardInput = new ByteArrayInputStream(gatewayCrds.getBytes("UTF-8"))
+		}
+
+		exec {
+			commandLine "docker", "exec", k3s, "kubectl", "wait", "--for=condition=Established", "--timeout=60s", "crd/gatewayclasses.gateway.networking.k8s.io", "crd/gateways.gateway.networking.k8s.io", "crd/httproutes.gateway.networking.k8s.io"
+		}
+
+		kubectlApply(file("compose-recipes/k3s/traefik.yaml").text)
+
+		exec {
+			commandLine "docker", "exec", k3s, "kubectl", "-n", "kube-system", "rollout", "status", "deploy/traefik", "--timeout=90s"
+			ignoreExitValue = true
+		}
+	}
+}
+
+// Give the PortalK8sAgent direct API credentials (the production model, no
+// unauthenticated proxy). Apply the ServiceAccount and RBAC, mint a long-lived
+// token, read the cluster CA, and write the PortalK8sAgentConfiguration into
+// Liferay's OSGi configs directory (Felix fileinstall) through docker exec, so
+// the agent reaches the API server directly at k3s:6443 with the token.
+
+tasks.register("deployAgentCredentials") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	description = "Deploy the PortalK8sAgent ServiceAccount credentials and configuration to Liferay."
+	group = "liferay k8s"
+
+	doLast {
+		kubectlApply(file("compose-recipes/k3s/agent-rbac.yaml").text)
+
+		String token = ""
+
+		for (int i = 0; i < 30; i++) {
+			ByteArrayOutputStream tokenOut = new ByteArrayOutputStream()
+
+			exec {
+				commandLine "docker", "exec", k3s, "kubectl", "get", "secret", "liferay-portal-k8s-agent-token", "-n", "default", "-o", "jsonpath={.data.token}"
+				ignoreExitValue = true
+				standardOutput = tokenOut
+			}
+
+			token = tokenOut.toString().trim()
+
+			if (token) {
+				break
+			}
+
+			Thread.sleep(2000)
+		}
+
+		if (!token) {
+			throw new GradleException("timed out waiting for the ServiceAccount token")
+		}
+
+		ByteArrayOutputStream caCertOutputStream = new ByteArrayOutputStream()
+
+		exec {
+			commandLine "docker", "exec", k3s, "kubectl", "get", "secret", "liferay-portal-k8s-agent-token", "-n", "default", "-o", "jsonpath={.data.ca\\.crt}"
+			standardOutput = caCertOutputStream
+		}
+
+		String caCertData = caCertOutputStream.toString().trim()
+		String saToken = new String(token.decodeBase64())
+
+		Map<String, String> configFiles = [
+			"com.liferay.portal.k8s.agent.configuration.PortalK8sAgentConfiguration.config": """\
+active="true"
+apiServerHost="k3s"
+apiServerPort="6443"
+apiServerSSL="true"
+caCertData="${caCertData}"
+enabled="true"
+namespace="default"
+saToken="${saToken}"
+portalK8sConfigurationPropertiesMutators.cardinality.minimum=I"2"
+""",
+
+			// Disable the BaseURL mutator's company lookup so it does not overwrite
+			// the baseURL set here (the ingress URL). This leaves the Annotations
+			// and Labels mutators, satisfying cardinality.minimum=2.
+			"com.liferay.portal.k8s.agent.internal.mutator.BaseURLPortalK8sConfigurationPropertiesMutator.config": "_companyLocalService.target=\"(service.vendor=this.is.the.only.way.to.disable.this.component.i.could.find)\"\n"
+		]
+
+		configFiles.each {
+			name, content ->
+
+			exec {
+				commandLine "docker", "exec", "-i", liferayContainer, "sh", "-c", "cat > /opt/liferay/osgi/configs/${name}"
+				standardInput = new ByteArrayInputStream(content.getBytes("UTF-8"))
+			}
+		}
+
+		logger.lifecycle("PortalK8sAgent credentials deployed to Liferay (direct API access at k3s:6443)")
+	}
+}
+
+// Connect to the cluster from the host: writes a kubeconfig pointing at the k3s
+// container's IP (reachable directly on Linux; the k3s serving cert already
+// lists that IP). Re-run after a restart (the container IP can change). The
+// cluster, user and context are named after the workspace, not k3s's
+// "default", so they do not clash with other kubeconfig entries.
+
+tasks.register("k3sKubeconfig") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	description = "Write a host kubeconfig for the k3s cluster to build/kubeconfig."
+	group = "liferay k8s"
+
+	doLast {
+		ByteArrayOutputStream ipOut = new ByteArrayOutputStream()
+
+		exec {
+			commandLine "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", k3s
+			standardOutput = ipOut
+		}
+
+		String containerIp = ipOut.toString().trim()
+
+		if (!containerIp) {
+			logger.warn("k3s container '${k3s}' is not running; skipping kubeconfig")
+
+			return
+		}
+
+		ByteArrayOutputStream configOut = new ByteArrayOutputStream()
+
+		exec {
+			commandLine "docker", "exec", k3s, "cat", "/etc/rancher/k3s/k3s.yaml"
+			standardOutput = configOut
+		}
+
+		File out = file("${buildDir}/kubeconfig")
+
+		out.parentFile.mkdirs()
+
+		out.text = configOut.toString().replace(
+			"127.0.0.1", containerIp
+		).replaceAll(
+			/(?m)^(\s*(?:- )?(?:cluster|current-context|name|user): )default$/, "\$1${config.namespace}"
+		)
+
+		logger.lifecycle("kubeconfig written: ${out} (server https://${containerIp}:6443)")
+		logger.lifecycle(" export KUBECONFIG=${out}")
+		logger.lifecycle(" kubectl get pods -A")
+
+		// Optionally point the default kubeconfig (~/.kube/config) at this cluster
+		// so host kubectl works with no KUBECONFIG. The user's original is backed
+		// up once to ~/.kube/config.lec-backup before the first overwrite.
+
+		if (config.k3sKubeconfigDefault) {
+			File defaultConfig = new File(System.getProperty("user.home"), ".kube/config")
+
+			defaultConfig.parentFile.mkdirs()
+
+			File backup = new File(defaultConfig.parentFile, "config.lec-backup")
+
+			if (defaultConfig.exists() && !backup.exists()) {
+				backup.text = defaultConfig.text
+
+				logger.lifecycle("backed up existing ~/.kube/config -> ${backup}")
+			}
+
+			defaultConfig.text = out.text
+
+			logger.lifecycle("default kubeconfig overwritten: ${defaultConfig}")
+		}
+	}
+}
+
+// Remove the k3s stack and its state volume for a clean cluster. Not wired to
+// start or clean, because wiping the warm volume makes every start a slow cold
+// start.
+
+tasks.register("freshK3s") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	description = "Remove the k3s stack and its state volume so the next start is a clean cluster."
+	group = "liferay k8s"
+
+	doLast {
+		["cx-logs", "k3s", "k3s-dns-forwarder", "localhost-proxy"].each {
+			String service ->
+
+			exec {
+				commandLine "docker", "rm", "-f", "${config.namespace}-${service}"
+				ignoreExitValue = true
+			}
+		}
+
+		exec {
+			commandLine "docker", "volume", "rm", "${config.namespace}_k3s-data"
+			ignoreExitValue = true
+		}
+
+		logger.lifecycle("freshK3s: removed the k3s stack and ${config.namespace}_k3s-data; the next start is a clean cluster")
+	}
+}
+
+// Bringing the environment up (`lec start` runs ./gradlew start) refreshes
+// build/kubeconfig (and ~/.kube/config with
+// lr.docker.environment.k3s.kubeconfig.default=true).
+
+if (config.useK3s) {
+	tasks.matching {
+		it.name == "start"
+	}.all {
+		it.finalizedBy "k3sKubeconfig"
+	}
+}
+
+project.plugins.apply "docker-common"

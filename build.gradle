@@ -12,6 +12,12 @@ plugins {
 	id "docker-liferay-bundle"
 }
 
+dependencies {
+	// Pin Source Formatter so that a new release does not change the expected
+	// format without a change in this repository
+	sourceFormatter group: "com.liferay", name: "com.liferay.source.formatter", version: "1.0.1665"
+}
+
 if (Boolean.getBoolean("env.mode.ci")) {
 	formatSource {
 		failOnAutoFix = true

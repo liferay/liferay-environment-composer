@@ -1,0 +1,57 @@
+jobs:
+    apply-source-formatter-changes:
+        if: github.repository == 'liferay/liferay-environment-composer'
+        runs-on: ubuntu-latest
+        steps:
+            -   uses: actions/checkout@v4
+            -   uses: actions/setup-java@v4
+                with:
+                    distribution: zulu
+                    java-version: "21"
+            -   continue-on-error: true
+                run: ./gradlew formatSource
+            -   id: diff
+                run: |
+                    if git diff --quiet; then
+                        echo "The source formatter changed no files"
+                        echo "changed=false" >>"${GITHUB_OUTPUT}"
+                        exit 0
+                    fi
+                    git diff --stat
+                    echo "changed=true" >>"${GITHUB_OUTPUT}"
+            -   id: body
+                if: steps.diff.outputs.changed == 'true'
+                run: |
+                    body='Changes from running `./gradlew formatSource`'
+                    version="$(./gradlew dependencies --configuration sourceFormatter | grep "com.liferay:com.liferay.source.formatter:latest" | grep -Eo '\S+$' || true)"
+                    if [[ -n "${version}" ]]; then
+                        body="${body} with source formatter ${version}"
+                    fi
+                    echo "body=${body}." >>"${GITHUB_OUTPUT}"
+            -   env:
+                    BODY: ${{ steps.body.outputs.body }}
+                    BRANCH: auto/source-formatter
+                    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                if: steps.diff.outputs.changed == 'true'
+                run: |
+                    if git fetch origin "${BRANCH}" 2>/dev/null && git diff --quiet FETCH_HEAD; then
+                        echo "The ${BRANCH} branch already has these changes"
+                    else
+                        git checkout -B "${BRANCH}"
+                        git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit --all --message "applies source formatter changes"
+                        git push --force origin "${BRANCH}"
+                    fi
+                    pull_request="$(gh pr list --head "${BRANCH}" --json number --jq ".[].number")"
+                    if [[ -n "${pull_request}" ]]; then
+                        gh pr edit "${pull_request}" --body "${BODY}"
+                        exit 0
+                    fi
+                    gh pr create --body "${BODY}" --head "${BRANCH}" --title "Apply source formatter changes"
+name: Apply Source Formatter Changes
+on:
+    schedule:
+        -   cron: 0 6 * * 1-5
+    workflow_dispatch:
+permissions:
+    contents: write
+    pull-requests: write

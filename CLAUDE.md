@@ -108,6 +108,7 @@ User docs live in `docs/wiki/` and are synced to the GitHub wiki on push to `mas
 ## CI
 
 GitHub Actions workflows in `.github/workflows/`:
+- `apply-source-formatter-changes.yaml` - Scheduled run of `./gradlew formatSource`; opens a pull request when it produces a diff
 - `check-source-formatting.yaml` - Runs `./gradlew formatSource -Denv.mode.ci=true`
 - `validate-database-import.yaml` - Validates database import
 - `test-e2e-basic.yaml` - Runs BATS e2e test

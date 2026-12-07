@@ -20,8 +20,10 @@ jobs:
 name: Sync Wiki
 on:
     push:
-        branches: [master]
-        paths: [docs/wiki/**]
+        branches:
+            -   master
+        paths:
+            -   docs/wiki/**
     workflow_dispatch:
 permissions:
     contents: write

@@ -13,4 +13,5 @@ jobs:
 name: Test e2e basic
 on:
     pull_request:
-        branches: [master]
+        branches:
+            -   master

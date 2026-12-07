@@ -15,8 +15,8 @@ services:
             timeout: 5s
         hostname: ldap.liferay.com
         ports:
-            -   "${LDAP_PORT}:389"
-            -   "${LDAPS_PORT}:636"
+            -   ${LDAP_PORT}:389
+            -   ${LDAPS_PORT}:636
         volumes:
             -   ldap-data:/var/lib/ldap
             -   ldap-config:/etc/ldap/slapd.d

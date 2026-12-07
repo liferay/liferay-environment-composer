@@ -8,5 +8,5 @@ services:
             timeout: 5s
         image: maildev/maildev
         ports:
-            -   "${MAIL_WEB_PORT}:1080"
-            -   "${MAIL_SMTP_PORT}:1025"
+            -   ${MAIL_WEB_PORT}:1080
+            -   ${MAIL_SMTP_PORT}:1025

@@ -15,4 +15,4 @@ services:
             -   WEBSERVER_HOSTNAMES=${WEBSERVER_HOSTNAMES:-localhost}
             -   WEBSERVER_UPSTREAM_FILE=upstream.conf
         ports:
-            -   "${WEBSERVER_HOST_PORT}:${WEBSERVER_CONTAINER_PORT}"
+            -   ${WEBSERVER_HOST_PORT}:${WEBSERVER_CONTAINER_PORT}

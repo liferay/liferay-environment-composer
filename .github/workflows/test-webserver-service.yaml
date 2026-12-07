@@ -151,8 +151,9 @@ name: Test Webserver Service
 on:
     pull_request:
         paths:
-            -   'compose-recipes/webserver/**'
+            -   compose-recipes/webserver/**
     push:
-        branches: ["master"]
+        branches:
+            -   master
         paths:
-            -   'compose-recipes/webserver/**'
+            -   compose-recipes/webserver/**

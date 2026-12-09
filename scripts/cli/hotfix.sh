@@ -264,8 +264,8 @@ _smokeTestHotfix() {
 
 	_print_step "Starting ${container}"
 	if ! docker create --label lec.hotfix.smoke-test=true --name "${container}" --publish "127.0.0.1::8080" "liferay/dxp:${image_tag}" >/dev/null ||
-		! docker cp "${work_dir}/liferay" "${container}:/mnt/" >/dev/null ||
-		! docker start "${container}" >/dev/null; then
+	   ! docker cp "${work_dir}/liferay" "${container}:/mnt/" >/dev/null ||
+	   ! docker start "${container}" >/dev/null; then
 		_errorExit "Cannot start ${container}"
 	fi
 

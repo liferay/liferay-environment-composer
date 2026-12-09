@@ -94,9 +94,35 @@ _runGogoCommand() {
 	local command="${2}"
 
 	local output
+	local status=0
+
+	if docker exec "${container}" test -x /usr/local/bin/run_gogo_command.sh; then
+		output="$(docker exec "${container}" run_gogo_command.sh "${command}" 2>/dev/null)" || status=2
+	else
+		output="$(_runGogoCommandWithTelnet "${container}" "${command}")" || status=2
+	fi
+
+	if [[ "${status}" -gt 0 ]]; then
+		echo "(Gogo Shell did not answer, or ${command} did not finish within 2 minutes)"
+
+		return 2
+	fi
+
+	if [[ -n "${output}" ]]; then
+		echo "${output}"
+
+		return 1
+	fi
+
+	echo "(empty)"
+}
+
+_runGogoCommandWithTelnet() {
+	local container="${1}"
+	local command="${2}"
 
 	# shellcheck disable=SC2016
-	if ! output="$(docker exec "${container}" bash -c '
+	docker exec "${container}" bash -c '
 		coproc GOGO { telnet localhost 11311 2>/dev/null; }
 
 		_readUntilPrompt() {
@@ -135,19 +161,7 @@ _runGogoCommand() {
 		printf "disconnect\ny\n" >&"${GOGO[1]}"
 
 		printf "%s" "${output}" | tr -d "\r" | tail -n +2 | sed "/^\s*$/d"
-	' "${command}")"; then
-		echo "(Gogo Shell did not answer, or ${command} did not finish within 2 minutes)"
-
-		return 2
-	fi
-
-	if [[ -n "${output}" ]]; then
-		echo "${output}"
-
-		return 1
-	fi
-
-	echo "(empty)"
+	' "${command}"
 }
 _selectHotfixURL() {
 	local dxpVersion="${1#dxp-}"

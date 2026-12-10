@@ -70,7 +70,7 @@ Services are toggled via `lr.docker.environment.service.enabled[<name>]` in `gra
 
 ### CLI Tool
 
-`scripts/cli/lec.sh` - Interactive shell tool for workspace lifecycle management. Source it with `source scripts/cli/shell-source.sh` to get the `lec` command.
+`scripts/cli/lec.sh` - Interactive shell tool for workspace lifecycle management. Source it with `source scripts/cli/shell-source.sh` to get the `lec` command. Large commands live in their own file next to it (for example `scripts/cli/hotfix.sh`), which `lec.sh` sources so their `cmd_*` functions are found like any other.
 
 Key subcommands:
 - `lec init [ticket] [version]` - Initialize a new project workspace

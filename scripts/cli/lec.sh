@@ -516,11 +516,18 @@ _getServicePorts() {
 		{{- end}}
 	EOF
 
-	local hostname
-	hostname="$(_getComposeProjectName "${projectDir}").localhost"
-
 	(
 		cd "${projectDir}" || exit 1
+
+		# With k3s, the default instance's virtual host is
+		# <project>.localtest.me, the host client extensions accept.
+
+		local hostname
+		hostname="$(_getComposeProjectName "${projectDir}").localhost"
+
+		if docker compose ps --services | grep -qx "k3s"; then
+			hostname="$(_getComposeProjectName "${projectDir}").localtest.me"
+		fi
 
 		docker compose ps ${serviceName:+"${serviceName}"} --format "${template}" |
 			sed -E "s@((https?://)localhost:(80|443|8080|8443|9080)),-@\1,\2${hostname}:\3@g" |

@@ -155,8 +155,10 @@ ext {
 			String expectedWebId = config.defaultCompanyVirtualHost["webId"]
 			String expectedHostName = config.defaultCompanyVirtualHost["hostname"]
 
-			if (expectedHostName.endsWith(".localhost")) {
-				expectedHostName = expectedHostName.substring(0, expectedHostName.length() - ".localhost".length())
+			for (String suffix in [".localtest.me", ".localhost"]) {
+				if (expectedHostName.endsWith(suffix)) {
+					expectedHostName = expectedHostName.substring(0, expectedHostName.length() - suffix.length())
+				}
 			}
 
 			List<File> environmentFolders = fileTree("${config.lxcRepositoryPath}/liferay/configs") {
@@ -634,12 +636,29 @@ ext {
 		}
 	}
 
+	// With the k3s service, client extensions call Liferay at these hosts from
+	// pods, where some HTTP clients resolve *.localhost to loopback without DNS.
+	// *.localtest.me goes through DNS, and the k3s recipe routes it to Liferay.
+
+	virtualHostSuffix = {
+		return config.services.contains("k3s") ? ".localtest.me" : ".localhost"
+	}
+
 	updateVirtualHosts = {
-		executeSQLQuery("update VirtualHost set hostname = concat(hostname, '.localhost') where hostname <> 'localhost' and hostname not like '%.localhost'", config.databaseName)
+		String suffix = virtualHostSuffix()
+
+		if (suffix != ".localhost") {
+
+			// A dump sanitized earlier ends in .localhost; replace that suffix.
+
+			executeSQLQuery("update VirtualHost set hostname = replace(hostname, '.localhost', '') where hostname like '%.localhost'", config.databaseName)
+		}
+
+		executeSQLQuery("update VirtualHost set hostname = concat(hostname, '${suffix}') where hostname <> 'localhost' and hostname not like '%${suffix}'", config.databaseName)
 
 		config.companyVirtualHosts = null
 
-		println "Added .localhost to the end of all virtual host names that were not localhost"
+		println "Added ${suffix} to the end of all virtual host names that were not localhost"
 	}
 }
 

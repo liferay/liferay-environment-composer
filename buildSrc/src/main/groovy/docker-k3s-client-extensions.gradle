@@ -1,0 +1,1117 @@
+import groovy.io.FileType
+
+import groovy.json.JsonGenerator
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+import org.gradle.process.internal.ExecException
+
+ext {
+	cxChart = config.k3sCxChart
+	cxChartVersion = config.k3sCxChartVersion
+	cxRoot = file("client-extensions")
+
+	// Discovery: a directory with an LCP.json or a supplied *.zip, in any layout
+	// under client-extensions.
+
+	discoverClientExtensions = {
+		List<File> clientExtensions = []
+
+		if (!cxRoot.isDirectory()) {
+			return clientExtensions
+		}
+
+		cxRoot.eachFileRecurse(FileType.FILES) {
+			File file ->
+
+			if (file.name.endsWith(".zip")) {
+				clientExtensions << file
+			}
+		}
+
+		cxRoot.traverse(type: FileType.DIRECTORIES) {
+			File dir ->
+
+			if (new File(dir, "LCP.json").exists()) {
+				clientExtensions << dir
+			}
+		}
+
+		// A client extension built from source is deployed from the zip its
+		// buildClientExtensionZip builds, so leave out everything inside its
+		// project: the project and build directories (both have an LCP.json) and
+		// dist's zip.
+
+		List<Task> zipTasks = rootProject.subprojects.findResults {
+			it.tasks.findByName("buildClientExtensionZip")
+		}
+
+		List<File> projectDirs = zipTasks.collect {
+			it.project.projectDir
+		}
+
+		List<File> builtZips = zipTasks.collectMany {
+			it.outputs.files.files.findAll {
+				it.name.endsWith(".zip") && it.exists()
+			}
+		}
+
+		return clientExtensions.findAll {
+			File entry ->
+
+			!projectDirs.any {
+				(entry.absolutePath + File.separator).startsWith(it.absolutePath + File.separator)
+			}
+		} + builtZips
+	}
+
+	// Order client extensions by their LCP.json "dependencies" (the field Liferay
+	// Cloud uses): a topological sort so each one deploys after the ones it
+	// depends on.
+
+	orderByDependencies = {
+		List<File> entries ->
+
+		if (entries.size() < 2) {
+			return entries
+		}
+
+		Map<String, File> entryById = [:]
+		Map<String, List<String>> dependencyIdsById = [:]
+
+		entries.each {
+			File entry ->
+
+			File lcpFile = new File(materialize(entry), "LCP.json")
+
+			if (!lcpFile.exists()) {
+				return
+			}
+
+			def lcp = new JsonSlurper().parse(lcpFile)
+			String id = (lcp.id ?: (entry.name - ".zip")).toString().toLowerCase()
+
+			entryById[id] = entry
+			dependencyIdsById[id] = (lcp.dependencies ?: []).collect {
+				it.toString().toLowerCase()
+			}
+		}
+
+		Set<String> knownIds = entryById.keySet()
+
+		List<String> unresolvableIds = dependencyIdsById.values().flatten().findAll {
+			!knownIds.contains(it)
+		}.unique()
+
+		if (unresolvableIds) {
+			logger.warn("client-extensions: ignoring dependencies not in this workspace: ${unresolvableIds}")
+		}
+
+		Set<String> placedIds = [] as Set
+		List<File> orderedEntries = []
+		List<String> remainingIds = knownIds.toList()
+
+		while (!remainingIds.isEmpty()) {
+			List<String> readyIds = remainingIds.findAll {
+				id ->
+
+				dependencyIdsById[id].every {
+					dependencyId ->
+
+					placedIds.contains(dependencyId) || !knownIds.contains(dependencyId)
+				}
+			}
+
+			if (readyIds.isEmpty()) {
+				logger.warn("client-extensions: dependency cycle among ${remainingIds}; deploying in discovery order")
+
+				readyIds = remainingIds
+			}
+
+			readyIds.each {
+				id ->
+
+				orderedEntries << entryById[id]
+				placedIds << id
+			}
+
+			remainingIds -= readyIds
+		}
+
+		return orderedEntries + entries.findAll {
+			!orderedEntries.contains(it)
+		}
+	}
+
+	// Normalize an entry to a directory that has LCP.json. Only place where the
+	// zip-vs-source distinction matters.
+
+	materialize = {
+		File entry ->
+
+		if (entry.isDirectory()) {
+			return entry
+		}
+
+		File dest = new File(buildDir, "cx/${entry.name - '.zip'}")
+
+		delete dest
+
+		copy {
+			from zipTree(entry)
+			into dest
+		}
+
+		return dest
+	}
+
+	// The virtual instance of a client extension, by its directory or zip name or
+	// its LCP.json id, from virtual-instances.properties.
+
+	viMappingFile = new File(cxRoot, "virtual-instances.properties")
+
+	loadViMap = {
+		Properties properties = new Properties()
+
+		if (viMappingFile.exists()) {
+			viMappingFile.withInputStream {
+				InputStream inputStream ->
+
+				properties.load(inputStream)
+			}
+		}
+
+		return properties
+	}
+
+	resolveVirtualInstance = {
+		String sid, String name ->
+
+		Properties viMap = loadViMap()
+
+		return viMap.getProperty(name) ?: viMap.getProperty(sid) ?: "default"
+	}
+
+	podSpecOf = {
+		Map workload ->
+
+		return (workload.kind == "CronJob") ? workload.spec.jobTemplate.spec.template.spec : workload.spec.template.spec
+	}
+
+	// Everything about one client extension that does not need the cluster: its
+	// names, instance, ingress, and its configuration as k3s serves it.
+
+	clientExtensionFor = {
+		File entry ->
+
+		String name = entry.isDirectory() ? entry.name : (entry.name - ".zip")
+
+		File dir = materialize(entry)
+
+		File lcpFile = new File(dir, "LCP.json")
+
+		if (!lcpFile.exists()) {
+			logger.warn("skip ${entry.name}: no LCP.json")
+
+			return null
+		}
+
+		Map lcp = new JsonSlurper().parse(lcpFile)
+
+		String sid = lcp.id
+
+		String vid = resolveVirtualInstance(sid, name)
+
+		// The agent names the metadata by the instance's webId, and the same client
+		// extension can run in several instances, so the objects of another
+		// instance carry a DNS-safe sid+vid name.
+
+		String instanceWebId = (vid == "default") ? webId : vid
+
+		String vidSlug = vid.toLowerCase(
+		).replaceAll(
+			/[^a-z0-9]+/, "-"
+		).replaceAll(
+			/^-+|-+$/, ""
+		)
+
+		String deployName = (vid == "default") ? sid : "${sid}-${vidSlug}"
+
+		String kind = [cronjob: "CronJob", job: "Job"][(lcp.kind ?: "Deployment").toString().toLowerCase()] ?: "Deployment"
+
+		def port = lcp.loadBalancer?.targetPort
+
+		// A serving client extension gets an Ingress on <sid>.<vid>.localtest.me,
+		// which reaches traefik from the browser, from Liferay (the localhost-proxy)
+		// and from other client extensions (the CoreDNS rewrite).
+
+		String ingressHost = "${sid}.${vid}.localtest.me"
+
+		String ingressURL = (port && (kind == "Deployment")) ? "http://${ingressHost}" : null
+
+		Map configs = [:]
+
+		dir.listFiles(
+			{
+				File file ->
+
+				file.name.endsWith(".client-extension-config.json")
+			} as FileFilter)?.each {
+			File configFile ->
+
+			configs.putAll(new JsonSlurper().parse(configFile))
+		}
+
+		configs.values().findAll {
+			it instanceof Map
+		}.each {
+			Map config ->
+
+			// Every endpoint of a serving client extension is its ingress URL, and it
+			// registers in the resolved instance rather than the archive's "default".
+
+			if (ingressURL && config.containsKey("baseURL")) {
+				config.baseURL = ingressURL
+			}
+
+			if (ingressURL && config.containsKey("homePageURL")) {
+				config.homePageURL = ingressURL
+			}
+
+			if (config.containsKey("dxp.lxc.liferay.com.virtualInstanceId")) {
+				config["dxp.lxc.liferay.com.virtualInstanceId"] = instanceWebId
+			}
+		}
+
+		return [
+			configs: configs,
+			deployName: deployName,
+			dir: dir,
+			entry: entry,
+			env: (lcp.env ?: [:]).collectEntries {
+				key, value ->
+
+				[(key): value.toString()]
+			},
+			imageRepository: "lxc/${sid}",
+			ingressHost: ingressHost,
+			ingressURL: ingressURL,
+			instanceWebId: instanceWebId,
+			kind: kind,
+			lcp: lcp,
+			name: name,
+			port: port,
+			sid: sid,
+			vid: vid
+		]
+	}
+
+	// The Workspace writes the descriptor for client extensions built from source
+	// (com.liferay.gradle.plugins.workspace 17.2.0 and later). Supplied archives
+	// have none, so one is put together from the archive's configuration.
+
+	descriptorFor = {
+		Map clientExtension ->
+
+		// A source client extension is found by its project's name, or through its
+		// build directory, which also has an LCP.json.
+
+		Project cxProject = rootProject.allprojects.findAll {
+			it.file("build/client-extension-descriptor/client-extension-descriptor.json").exists() &&
+			((it.name == clientExtension.name) || clientExtension.dir.absolutePath.startsWith(it.projectDir.absolutePath + File.separator))
+		}.max {
+			it.projectDir.absolutePath.length()
+		}
+
+		Map descriptor
+
+		if (cxProject) {
+			descriptor = new JsonSlurper().parse(cxProject.file("build/client-extension-descriptor/client-extension-descriptor.json")).descriptor
+
+			logger.lifecycle("  descriptor from ${cxProject.path} (type ${descriptor.type})")
+		}
+		else {
+			// The Workspace builds each type on its own base image.
+
+			File dockerfile = new File(clientExtension.dir, "Dockerfile")
+
+			String baseImage = ""
+
+			if (dockerfile.exists()) {
+				baseImage = dockerfile.readLines().find {
+					it.startsWith("FROM ")
+				} ?: ""
+			}
+
+			String type = "service"
+
+			if (!baseImage || baseImage.contains("liferay/noop")) {
+				type = "configuration"
+			}
+			else if (baseImage.contains("liferay/batch")) {
+				type = "batch"
+			}
+			else if (baseImage.contains("liferay/caddy")) {
+				type = "frontend"
+			}
+
+			descriptor = [descriptorVersion: 1, image: [:], type: type]
+
+			logger.lifecycle("  no Workspace descriptor for ${clientExtension.name}; using its archive (type ${descriptor.type})")
+		}
+
+		return descriptor + [configs: clientExtension.configs]
+	}
+
+	// liferay.yaml, in the format of a Liferay Cloud Native environment: optional
+	// clientExtensionDefaults, and clientExtensions.<name> entries with chart
+	// values and enabled. Several files (for example base, then environment) are
+	// merged in order. An entry matches a client extension by its directory or zip
+	// name, its LCP.json id, or its deploy name.
+
+	cxLiferayYamlFiles = (config.k3sCxLiferayYamlFiles ?: [new File(cxRoot, "liferay.yaml").path]).collect {
+		file(it)
+	}
+
+	loadLiferayYaml = {
+		Map liferayYaml = [:]
+
+		cxLiferayYamlFiles.findAll {
+			it.exists()
+		}.each {
+			File liferayYamlFile ->
+
+			liferayYaml = deepMerge(liferayYaml, new JsonSlurper().parseText(captureOutput(["docker", "run", "--entrypoint", "yq", "--interactive", "--rm", helmImage, "--output-format=json", "."], liferayYamlFile.text)) ?: [:])
+		}
+
+		return liferayYaml
+	}
+
+	// As the platform's client-extension-elements.gotmpl does: entry keys replace
+	// the defaults' keys, and so do the top-level keys of its values.
+
+	mergeLiferayYamlEntry = {
+		Map defaults, Map entry ->
+
+		Map merged = new LinkedHashMap(defaults)
+
+		merged.putAll(entry)
+
+		if ((defaults.values instanceof Map) && (entry.values instanceof Map)) {
+			merged.values = new LinkedHashMap(defaults.values)
+
+			merged.values.putAll(entry.values)
+		}
+
+		return merged
+	}
+
+	// The entries matched by client extensions from the workspace. The others with
+	// a descriptor and a version are deployed from their registry.
+
+	cxLiferayYamlMatched = [] as Set
+
+	liferayYamlEntryFor = {
+		Map clientExtension ->
+
+		Map liferayYaml = loadLiferayYaml()
+
+		Map clientExtensions = (liferayYaml.clientExtensions instanceof Map) ? liferayYaml.clientExtensions : [:]
+
+		Map defaults = (liferayYaml.clientExtensionDefaults instanceof Map) ? liferayYaml.clientExtensionDefaults : [:]
+
+		String key = [clientExtension.name, clientExtension.sid, clientExtension.deployName].find {
+			clientExtensions[it] instanceof Map
+		}
+
+		// On the platform every client extension has an entry. Locally, one without
+		// an entry still gets the defaults.
+
+		if (!key && !defaults) {
+			return null
+		}
+
+		if (key) {
+			cxLiferayYamlMatched << key
+		}
+
+		return mergeLiferayYamlEntry(defaults, key ? clientExtensions[key] : [:])
+	}
+
+	logReplacedValues = {
+		Map liferayYamlValues, Map localValues, String prefix ->
+
+		localValues.each {
+			key, value ->
+
+			if (!liferayYamlValues.containsKey(key) || (key == "descriptor")) {
+				return
+			}
+
+			if ((value instanceof Map) && (liferayYamlValues[key] instanceof Map)) {
+				logReplacedValues(liferayYamlValues[key], value, "${prefix}${key}.")
+			}
+			else if (liferayYamlValues[key] != value) {
+				logger.lifecycle("  liferay.yaml ${prefix}${key} is replaced locally with ${value}")
+			}
+		}
+	}
+
+	// The chart values: LCP.json supplies what the descriptor leaves to the
+	// environment (kind, schedule, env, port, probes, replicas), liferay.yaml
+	// overrides it as it does on Liferay Cloud Native, and Composer sets
+	// what has to be local: the names, the instance, the domain the ingress serves,
+	// the image it built, the label the log tailer selects, and the Gateway API
+	// route through traefik's Gateway.
+
+	valuesFor = {
+		Map clientExtension, Map descriptor, Map liferayYamlEntry, boolean fromRegistry = false, String imageTag = "<image ID>" ->
+
+		Map lcp = clientExtension.lcp
+
+		Map workload = [
+			containerPort: clientExtension.port ?: 80,
+			env: clientExtension.env,
+			kind: clientExtension.kind,
+			replicas: lcp.scale ?: 1
+		]
+
+		if (lcp.schedule) {
+			workload.schedule = lcp.schedule
+		}
+
+		if (lcp.livenessProbe) {
+			workload.livenessProbe = lcp.livenessProbe
+		}
+
+		if (lcp.readinessProbe) {
+			workload.readinessProbe = lcp.readinessProbe
+		}
+
+		Map localValues = [
+			clientExtension: [
+				domain: clientExtension.ingressHost,
+				dxpNamespace: cxNamespace,
+				serviceId: clientExtension.sid,
+				virtualInstanceId: clientExtension.instanceWebId
+			],
+			descriptor: descriptor,
+			fullnameOverride: clientExtension.deployName,
+			labels: [(managedLabel): "true"],
+			podLabels: [(managedLabel): "true"]
+		]
+
+		// A client extension from a registry runs the image its descriptor names,
+		// which importRegistryImage imported. A built image is tagged with its ID,
+		// so the pod template changes only when the image does: a Deployment or
+		// CronJob rolls, and the chart names a new Job by its template's hash.
+
+		if (!fromRegistry) {
+			localValues.image = [pullPolicy: "IfNotPresent", repository: clientExtension.imageRepository, tag: imageTag]
+		}
+
+		Map liferayYamlValues = (liferayYamlEntry?.values instanceof Map) ? liferayYamlEntry.values : [:]
+
+		Map values = deepMerge([clientExtension: [configs: clientExtension.configs], service: [port: clientExtension.port ?: 80], workload: workload], liferayYamlValues)
+
+		// The chart's HTTPRoute needs the Service, so route only a client extension
+		// that gets one.
+
+		localValues.network = servesHttp(values, descriptor) ? [enabled: true, gatewayName: gatewayName, gatewayNamespace: gatewayNamespace] : [enabled: false]
+
+		if (liferayYamlEntry) {
+			logReplacedValues(liferayYamlValues, localValues, "")
+		}
+
+		return deepMerge(values, localValues)
+	}
+
+	// The chart's rule for creating the client extension's Service.
+
+	servesHttp = {
+		Map values, Map descriptor ->
+
+		if (values.service?.enabled instanceof Boolean) {
+			return values.service.enabled
+		}
+
+		boolean workloadEnabled = (values.workload?.enabled instanceof Boolean) ? values.workload.enabled : (descriptor.type != "configuration")
+
+		String workloadKind = values.workload?.kind ?: ((descriptor.type == "batch") ? "Job" : "Deployment")
+
+		return workloadEnabled && (workloadKind == "Deployment")
+	}
+
+	cxDeployedNames = []
+
+	// Build (or unpack) -> image -> import -> render -> apply, for one client
+	// extension. Used by deployClientExtensions and each project's deployToK3s.
+
+	deployClientExtension = {
+		File entry, Map registryDescriptor = null ->
+
+		Map clientExtension = clientExtensionFor(entry)
+
+		if (!clientExtension) {
+			return
+		}
+
+		logger.lifecycle(">> ${clientExtension.instanceWebId}/${clientExtension.sid}")
+
+		Map liferayYamlEntry = liferayYamlEntryFor(clientExtension)
+
+		if (liferayYamlEntry?.enabled?.toString() == "false") {
+			logger.lifecycle("  skipped: enabled: false in liferay.yaml")
+
+			return
+		}
+
+		if (!registryDescriptor) {
+			["descriptor", "separateNamespace", "version"].findAll {
+				liferayYamlEntry?.containsKey(it)
+			}.each {
+				logger.lifecycle("  liferay.yaml ${it} is not used for a client extension from the workspace")
+			}
+		}
+
+		cxDeployedNames << clientExtension.deployName
+
+		Map descriptor = registryDescriptor ? (registryDescriptor + [configs: clientExtension.configs]) : descriptorFor(clientExtension)
+
+		// The chart decides from the descriptor type whether there is a workload
+		// (not for configuration). A client extension from a registry has its image
+		// imported already.
+
+		String imageTag = null
+
+		if ((descriptor.type != "configuration") && !registryDescriptor) {
+			imageTag = captureOutput(["docker", "build", "--quiet", clientExtension.dir.absolutePath]).trim().replaceFirst(/^sha256:/, "").take(12)
+
+			String image = "${clientExtension.imageRepository}:${imageTag}"
+
+			exec {
+				commandLine "docker", "tag", imageTag, image
+			}
+
+			exec {
+				commandLine importImageCommand(image)
+			}
+		}
+
+		Map values = valuesFor(clientExtension, descriptor, liferayYamlEntry, registryDescriptor != null, imageTag)
+
+		List<Map> objects = toObjects(helmTemplate(clientExtension.deployName, cxChart, cxChartVersion, cxNamespace, values))
+
+		List<Map> workloads = objects.findAll {
+			it.kind in ["CronJob", "Deployment", "Job"]
+		}
+
+		List<Map> others = objects - workloads
+
+		// When the client extension does not become ready, show why: the
+		// operator's conditions (such as an unknown virtual instance) and the end
+		// of its pods' logs (such as a failing batch Job).
+
+		try {
+			// The ClientExtension resource first: the operator delivers it and the
+			// PortalK8sAgent answers with the ConfigMaps the workload mounts. Wait for
+			// them so the pod never sits in the kubelet's mount backoff.
+
+			kubectlApply(JsonOutput.toJson([apiVersion: "v1", items: others, kind: "List"]))
+
+			workloads.each {
+				Map workloadObject ->
+
+				podSpecOf(workloadObject).volumes.findAll {
+					it.configMap
+				}.collect {
+					it.configMap.name
+				}.each {
+					String configMapName ->
+
+					logger.lifecycle("  waiting for ${configMapName}")
+
+					exec {
+						commandLine "docker", "exec", k3s, "kubectl", "wait", "--for=create", "configmap/${configMapName}", "--timeout=300s"
+					}
+				}
+			}
+
+			// An unchanged Job keeps its name and is not run again. Remove this client
+			// extension's Jobs of an earlier image or template, and a failed one so
+			// that it runs again.
+
+			List<String> jobNames = workloads.findAll {
+				it.kind == "Job"
+			}.collect {
+				it.metadata.name
+			}
+
+			if (jobNames) {
+				captureOutput(["docker", "exec", k3s, "kubectl", "get", "job", "--output=jsonpath={range .items[*]}{.metadata.name} {.status.conditions[?(@.type==\"Failed\")].status}{\"\\n\"}{end}", "--selector=app.kubernetes.io/instance=${clientExtension.deployName},app.kubernetes.io/managed-by=Helm"]).readLines().findAll {
+					it.trim()
+				}.collect {
+					it.trim().split(" ")
+				}.findAll {
+					!(it[0] in jobNames) || ((it.length > 1) && (it[1] == "True"))
+				}.each {
+					String[] job ->
+
+					exec {
+						commandLine "docker", "exec", k3s, "kubectl", "delete", "job", job[0]
+					}
+				}
+			}
+
+			if (workloads) {
+				kubectlApply(JsonOutput.toJson([apiVersion: "v1", items: workloads, kind: "List"]))
+			}
+
+			exec {
+				commandLine "docker", "exec", k3s, "kubectl", "wait", "clientextension/${clientExtension.deployName}", "--for=condition=Ready", "--timeout=300s"
+			}
+		}
+		catch (Exception exception) {
+
+			// A failed kubectl command has printed its error already. Print any
+			// other error, which would otherwise be hidden.
+
+			if (!(exception instanceof ExecException)) {
+				logger.error("  ${exception}")
+			}
+
+			logClientExtensionFailure(clientExtension.deployName)
+
+			throw new GradleException("${clientExtension.instanceWebId}/${clientExtension.sid} did not become ready", exception)
+		}
+
+		boolean routed = others.any {
+			it.kind == "HTTPRoute"
+		}
+
+		if (routed) {
+			logger.lifecycle("  browser: http://${clientExtension.ingressHost}")
+		}
+	}
+
+	cxFailures = []
+
+	// Deploy one client extension in a full deploy: a failure is logged and
+	// recorded, and the deploy goes on with the others.
+
+	deployClientExtensionOrRecord = {
+		File entry, Map registryDescriptor = null ->
+
+		try {
+			deployClientExtension(entry, registryDescriptor)
+		}
+		catch (Exception exception) {
+			cxFailures << exception.message
+
+			logger.error("  failed: ${exception.message}")
+		}
+	}
+
+	logClientExtensionFailure = {
+		String deployName ->
+
+		exec {
+			commandLine "docker", "exec", k3s, "kubectl", "get", "clientextension/${deployName}", "--ignore-not-found", "--output=jsonpath={range .status.conditions[*]}  {.type}={.status} {.reason}: {.message}{\"\\n\"}{end}"
+			ignoreExitValue = true
+		}
+
+		exec {
+			commandLine "docker", "exec", k3s, "kubectl", "logs", "--all-containers", "--ignore-errors", "--prefix", "--selector=app.kubernetes.io/instance=${deployName}", "--tail=20"
+			ignoreExitValue = true
+		}
+	}
+
+	// A full deploy also removes the client extensions the chart deployed before
+	// that are no longer under client-extensions, are disabled in liferay.yaml, or
+	// moved to another instance. The
+	// operator's finalizer removes the ext-provision ConfigMap, so Liferay
+	// unregisters them.
+
+	pruneClientExtensions = {
+		String names = captureOutput(
+			["docker", "exec", k3s, "kubectl", "get", "clientextension", "--namespace=${cxNamespace}", "--selector=${managedLabel}=true", "--output=jsonpath={.items[*].metadata.name}"])
+
+		names.trim().split(/\s+/).findAll {
+			it && !cxDeployedNames.contains(it)
+		}.each {
+			String name ->
+
+			logger.lifecycle(">> remove ${name}: no longer deployed")
+
+			exec {
+				commandLine "docker", "exec", k3s, "kubectl", "delete", "clientextension", name, "--namespace=${cxNamespace}", "--wait=true"
+			}
+
+			exec {
+				commandLine "docker", "exec", k3s, "kubectl", "delete", "cronjob,deployment,httproute,job,service", "--namespace=${cxNamespace}", "--selector=app.kubernetes.io/instance=${name}", "--ignore-not-found"
+			}
+		}
+	}
+
+	// liferay.yaml entries with a descriptor and a version that no client extension
+	// in the workspace matches are deployed from their registry, as on the
+	// platform, and the rest of the deploy treats them like a supplied archive whose
+	// service ID is the entry's name. The host's Docker pulls the descriptor and the
+	// workload image, so a registry that needs a login works after docker login.
+
+	deployRegistryClientExtensions = {
+		Map liferayYaml = loadLiferayYaml()
+
+		Map clientExtensions = (liferayYaml.clientExtensions instanceof Map) ? liferayYaml.clientExtensions : [:]
+
+		Map defaults = (liferayYaml.clientExtensionDefaults instanceof Map) ? liferayYaml.clientExtensionDefaults : [:]
+
+		clientExtensions.findAll {
+			String key, entry ->
+
+			(entry instanceof Map) && !cxLiferayYamlMatched.contains(key)
+		}.each {
+			String key, Map entry ->
+
+			Map merged = mergeLiferayYamlEntry(defaults, entry)
+
+			if ((merged.enabled?.toString() == "false") || !merged.descriptor || !merged.version) {
+				return
+			}
+
+			String reference = merged.descriptor.toString().replaceFirst("^oci://", "") + ":" + merged.version
+
+			logger.lifecycle(">> ${key}: descriptor from ${reference}")
+
+			String output = captureOutput(["bash", "-c", 'docker pull -q "$0" >/dev/null && id="$(docker create "$0" descriptor)" && docker cp "${id}:/client-extension-descriptor.json" - | tar -xO; status=$?; docker rm "${id}" >/dev/null; exit "${status}"', reference])
+
+			Map descriptor = new JsonSlurper().parseText(output).descriptor
+
+			if ((descriptor.type != "configuration") && (descriptor.image instanceof Map)) {
+				importRegistryImage(descriptor.image)
+			}
+
+			// What clientExtensionFor reads from a supplied archive: the configuration
+			// and an LCP.json with the service ID, and the kind, port and schedule
+			// from the entry's values.
+
+			Map values = (merged.values instanceof Map) ? merged.values : [:]
+			Map workloadValues = (values.workload instanceof Map) ? values.workload : [:]
+
+			String kind = workloadValues.kind ?: ((descriptor.type == "batch") ? "Job" : "Deployment")
+
+			Map lcp = [id: key, kind: kind]
+
+			if ((kind == "Deployment") && (descriptor.type in ["frontend", "service"])) {
+				lcp.loadBalancer = [targetPort: workloadValues.containerPort ?: 80]
+			}
+
+			if (workloadValues.schedule) {
+				lcp.schedule = workloadValues.schedule
+			}
+
+			File dir = new File(buildDir, "cx-registry/${key}")
+
+			delete dir
+
+			dir.mkdirs()
+
+			new File(dir, "${key}.client-extension-config.json").setText(new JsonGenerator.Options().disableUnicodeEscaping().build().toJson(descriptor.configs ?: [:]), "UTF-8")
+			new File(dir, "LCP.json").text = JsonOutput.toJson(lcp)
+
+			deployClientExtensionOrRecord(dir, descriptor)
+		}
+	}
+
+	// Pulls a descriptor's workload image with the host's Docker and imports it
+	// into k3s by repository and tag. The digest is dropped from the descriptor,
+	// because an imported image may not keep the registry's manifest digest, and the
+	// pod would then pull from the registry without credentials.
+
+	importRegistryImage = {
+		Map image ->
+
+		String tagged = "${image.repository}:${image.tag}"
+
+		if (image.digest) {
+			String pinned = "${image.repository}@${image.digest}"
+
+			exec {
+				commandLine "docker", "pull", "-q", pinned
+			}
+
+			exec {
+				commandLine "docker", "tag", pinned, tagged
+			}
+
+			image.remove("digest")
+		}
+		else {
+			exec {
+				commandLine "docker", "pull", "-q", tagged
+			}
+		}
+
+		exec {
+			commandLine importImageCommand(tagged)
+		}
+	}
+
+	// A database kept from before the k3s recipe set the default instance's host
+	// still has "localhost", which inside a pod is the pod itself.
+
+	warnIfLiferayIsLocalhost = {
+		String mainDomain = captureOutput(
+			["docker", "exec", k3s, "kubectl", "get", "configmap", "${webId}-lxc-dxp-metadata", "--ignore-not-found", "--namespace=${cxNamespace}", "--output=jsonpath={.data.com\\.liferay\\.lxc\\.dxp\\.mainDomain}"])
+
+		if (mainDomain.trim() != "localhost") {
+			return
+		}
+
+		logger.warn("The default instance's host is localhost, so client extensions cannot reach Liferay. Set the instance's virtual host to ${config.namespace}.localtest.me.")
+	}
+}
+
+project.plugins.apply "docker-k3s"
+
+// Deploy the workspace's client extensions into the k3s recipe the way Liferay
+// Cloud Native deploys them: the Workspace writes each client extension's
+// descriptor, the platform's liferay-client-extension Helm chart renders the
+// workload and a ClientExtension resource from it, and the DXP operator
+// delivers the ext-provision ConfigMap that the PortalK8sAgent reads. Helm runs
+// in a container, so the host needs nothing beyond Docker.
+//
+// Tasks: deployClientExtensions builds, renders and applies every client
+// extension; renderClientExtensions prints their chart values without a
+// cluster; clientExtensionStatus shows the ClientExtension resources.
+//
+// Client extensions are found anywhere under client-extensions: a directory
+// with an LCP.json, a supplied *.zip, or a Workspace project (deployed from
+// the zip it builds). client-extensions/virtual-instances.properties maps a
+// client extension (<name|sid> = vid) to a virtual instance; the rest go to
+// the default instance.
+//
+// Properties (read by Config):
+//
+// lr.docker.environment.k3s.cx.chart: chart reference or local chart directory
+// lr.docker.environment.k3s.cx.chart.version: chart version (OCI reference)
+// lr.docker.environment.k3s.cx.liferay.yaml: liferay.yaml files, comma-separated
+//
+// Settings a Liferay Cloud Native environment keeps in its liferay.yaml
+// (replicas, env, probes, resources, a CronJob schedule, enabled) are read from
+// client-extensions/liferay.yaml or the files that property lists, in the same
+// format and with the same merge rules. An entry with a descriptor and a
+// version that no client extension in the workspace matches is deployed from
+// its registry, as on the platform.
+
+tasks.register("deployClientExtensions") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	dependsOn "deployDxpOperator", "deployGateway"
+	description = "Build (or unpack) each client extension and deploy it into k3s through the platform chart."
+	group = "liferay k8s"
+
+	doLast {
+		cxDeployedNames.clear()
+		cxFailures.clear()
+		cxLiferayYamlMatched.clear()
+
+		orderByDependencies(discoverClientExtensions()).each {
+			File entry ->
+
+			deployClientExtensionOrRecord(entry)
+		}
+
+		deployRegistryClientExtensions()
+
+		pruneClientExtensions()
+
+		warnIfLiferayIsLocalhost()
+
+		if (cxFailures) {
+			throw new GradleException("Client extensions that did not deploy:\n${cxFailures.join("\n")}")
+		}
+	}
+}
+
+tasks.register("renderClientExtensions") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	description = "Print the chart values and host of each client extension (no cluster)."
+	group = "liferay k8s"
+
+	doLast {
+		orderByDependencies(discoverClientExtensions()).each {
+			File entry ->
+
+			Map clientExtension = clientExtensionFor(entry)
+
+			if (!clientExtension) {
+				return
+			}
+
+			Map liferayYamlEntry = liferayYamlEntryFor(clientExtension)
+
+			if (liferayYamlEntry?.enabled?.toString() == "false") {
+				println "# ===== ${clientExtension.instanceWebId}/${clientExtension.sid} skipped (enabled: false) ====="
+
+				return
+			}
+
+			println "# ===== ${clientExtension.instanceWebId}/${clientExtension.sid} name=${clientExtension.deployName} ingress=${clientExtension.ingressURL} ====="
+
+			println JsonOutput.prettyPrint(new JsonGenerator.Options().disableUnicodeEscaping().build().toJson(valuesFor(clientExtension, descriptorFor(clientExtension), liferayYamlEntry)))
+		}
+	}
+}
+
+tasks.register("clientExtensionStatus") {
+	onlyIf("using k3s") {
+		config.useK3s
+	}
+
+	description = "Show the ClientExtension resources and their status."
+	group = "liferay k8s"
+
+	doLast {
+		exec {
+			commandLine "docker", "exec", k3s, "kubectl", "get", "clientextension", "--all-namespaces"
+		}
+	}
+}
+
+// Wire the client extension deploys into the build only in a workspace with
+// the k3s service, so other workspaces never build client extensions for it.
+
+if (config.useK3s) {
+
+	// Client extensions reach Liferay through k3s, so the Liferay image does not
+	// carry them as well: their dockerDeploy is skipped, and zips an earlier
+	// build left in build/docker/client-extensions are removed.
+
+	gradle.projectsEvaluated {
+		allprojects.findAll {
+			Project subproject ->
+
+			subproject.tasks.findByName("buildClientExtensionZip")
+		}.each {
+			Project subproject ->
+
+			subproject.tasks.matching {
+				it.name == "dockerDeploy"
+			}.configureEach {
+				onlyIf("client extensions deploy through k3s") {
+					false
+				}
+			}
+		}
+	}
+
+	tasks.named("dockerDeploy").configure {
+		doFirst {
+			delete fileTree("${buildDir}/docker/client-extensions")
+		}
+	}
+	// The descriptor tasks run before anything reads the descriptors.
+
+	gradle.projectsEvaluated {
+		List<Task> descriptorTasks = rootProject.allprojects.collectMany {
+			Project subproject ->
+
+			subproject.tasks.findAll {
+				it.name == "createClientExtensionDescriptor"
+			}
+		}
+
+		["deployClientExtensions", "renderClientExtensions"].each {
+			tasks.named(it).configure {
+				dependsOn descriptorTasks
+			}
+		}
+	}
+
+	// Per client extension: from its project, `../../gradlew deployToK3s` rebuilds
+	// just that client extension and deploys it again.
+
+	gradle.projectsEvaluated {
+		rootProject.allprojects.each {
+			Project subproject ->
+
+			Task zipTask = subproject.tasks.findByName("buildClientExtensionZip")
+
+			if (!zipTask) {
+				return
+			}
+
+			subproject.tasks.register("deployToK3s") {
+				dependsOn zipTask
+				description = "Rebuild this client extension and deploy it into k3s again."
+				group = "liferay k8s"
+
+				Task descriptorTask = subproject.tasks.findByName("createClientExtensionDescriptor")
+
+				if (descriptorTask) {
+					dependsOn descriptorTask
+				}
+
+				doLast {
+					File zip = zipTask.outputs.files.files.find {
+						it.name.endsWith(".zip")
+					}
+
+					if (!zip) {
+						throw new GradleException("no built zip from ${zipTask.path}")
+					}
+
+					rootProject.deployClientExtension(zip)
+				}
+			}
+		}
+	}
+
+	// Bringing the environment up (`lec start` runs ./gradlew start) also deploys
+	// the client extensions.
+
+	tasks.matching {
+		it.name == "start"
+	}.all {
+		it.finalizedBy "deployClientExtensions"
+	}
+
+	// Print the kubeconfig's export line last, after the deploy output.
+
+	tasks.named("k3sKubeconfig").configure {
+		mustRunAfter "deployClientExtensions"
+	}
+
+	gradle.projectsEvaluated {
+		List<Task> zipTasks = allprojects.collectMany {
+			Project subproject ->
+
+			subproject.tasks.findAll {
+				it.name == "buildClientExtensionZip"
+			}
+		}
+
+		// Deploy and render source client extensions from freshly built zips.
+
+		tasks.named("deployClientExtensions").configure {
+			dependsOn zipTasks
+		}
+
+		tasks.named("renderClientExtensions").configure {
+			dependsOn zipTasks
+		}
+	}
+
+	// The PortalK8sAgent needs its API credentials before client extensions are
+	// delivered.
+
+	tasks.named("deployClientExtensions").configure {
+		dependsOn "deployAgentCredentials"
+	}
+}

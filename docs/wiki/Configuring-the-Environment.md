@@ -33,6 +33,8 @@ Each service page lists its own port variables. Run [`lec ports`](lec-CLI-Refere
 
 `lec ports` prints both `http://localhost:<port>` and `http://<namespace>.localhost:<port>` for browser-facing ports. The `*.localhost` form gives each project a distinct hostname, so the browser keeps separate sessions per project. Either URL works.
 
+With the k3s service, the namespaced link is `http://<namespace>.localtest.me:<port>` instead, the host that client extensions accept (see [Client Extensions in k3s](Client-Extensions-in-k3s#open-liferay)).
+
 > **macOS:** the OS resolver does not handle `*.localhost`. Chrome, Firefox, and Edge resolve it internally, but Safari, `curl`, `wget`, and other tools do not. Add `127.0.0.1 <namespace>.localhost` to `/etc/hosts` for each project if you use those tools.
 
 ## Docker image versions

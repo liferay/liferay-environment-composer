@@ -28,6 +28,7 @@
 .gradle
 .idea
 keystore.p12
+/.yarnrc
 /bundles
 /containerLogs
 /data/*
@@ -47,5 +48,6 @@ keystore.p12
 /scripts/cli/dependencies
 /scripts/tests/resources/
 /shared_workspaces
+/yarn.lock
 test-results
 testDependencies/**/*
